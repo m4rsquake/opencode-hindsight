@@ -105,6 +105,23 @@ describe("MemoryEngine recall", () => {
     await engine.onPrompt({ sessionID: "s1", agent: "orchestrator" }, "0123456789ABCDEF");
     assert.deepEqual(recallCalls, ["0123456789"]);
   });
+
+  it("reuses cached recall block for the same (sessionID, turnKey) across intra-turn tool calls", async () => {
+    const { client, recallCalls } = makeFakeClient({ recallItems: [{ text: "Cached fact" }] });
+    const engine = createMemoryEngine({
+      config: makeConfig({ agents: { include: ["orchestrator"] } }),
+      client,
+    });
+
+    const session = { sessionID: "s1", agent: "orchestrator" };
+    const first = await engine.onPrompt(session, "inspect logs", "msg-1");
+    const second = await engine.onPrompt(session, "inspect logs", "msg-1");
+    const nextTurn = await engine.onPrompt(session, "now fix it", "msg-2");
+
+    assert.equal(first, second);
+    assert.ok(nextTurn?.includes("- Cached fact"));
+    assert.deepEqual(recallCalls, ["inspect logs", "now fix it"]);
+  });
 });
 
 describe("MemoryEngine retain", () => {

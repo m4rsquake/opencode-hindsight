@@ -1,6 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { createHash } from "node:crypto";
 import { loadConfig, resolveBankId, type LoadConfigInput, type PluginConfig } from "./config.ts";
 import { createMemoryEngine, type SessionIdentity } from "./engine.ts";
 import { createHindsightClient, type HindsightClient, type HindsightClientOptions } from "./hindsight-client.ts";
@@ -19,9 +17,23 @@ export interface OpencodeV2SessionInfo {
   location?: OpencodeV2Location;
 }
 
-export interface OpencodeV2PromptInput {
-  sessionID: string;
-  prompt?: { text?: string };
+export interface OpencodeV2ContextPart {
+  type?: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface OpencodeV2ContextMessage {
+  id?: string;
+  role?: string;
+  content?: OpencodeV2ContextPart[];
+  [key: string]: unknown;
+}
+
+export interface OpencodeV2ContextHookInput {
+  sessionID?: string;
+  agent?: string;
+  messages?: OpencodeV2ContextMessage[];
 }
 
 export interface OpencodeV2Event {
@@ -36,26 +48,11 @@ export interface OpencodeV2HookHandle {
 export interface OpencodeV2Context {
   options?: Record<string, unknown>;
   location?: OpencodeV2Location;
-  agent?: {
-    transform?(
-      fn: (draft: { default?(): string | undefined }) => void | Promise<void>,
-    ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
-  };
   session?: {
     hook(
-      name: "prompt",
-      handler: (input: OpencodeV2PromptInput) => Promise<void> | void,
-    ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
-    hook(
       name: "context",
-      handler: (input: { sessionID?: string; agent?: string }) => Promise<void> | void,
+      handler: (input: OpencodeV2ContextHookInput) => Promise<void> | void,
     ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
-    synthetic(input: {
-      sessionID: string;
-      text: string;
-      description?: string;
-      resume?: boolean;
-    }): Promise<void>;
     get?(input: { sessionID: string }): Promise<OpencodeV2SessionInfo | { data?: OpencodeV2SessionInfo } | undefined>;
     context?(input: { sessionID: string }): Promise<OpencodeV2Message[] | { messages?: OpencodeV2Message[] } | undefined>;
   };
@@ -105,22 +102,36 @@ function unwrapSessionInfo(
   return raw as OpencodeV2SessionInfo;
 }
 
-function readDefaultAgentFromOpencodeConfig(): string | undefined {
-  const candidates = [
-    path.join(os.homedir(), ".config", "opencode", "opencode.jsonc"),
-    path.join(os.homedir(), ".config", "opencode", "opencode.json"),
-  ];
-  for (const filePath of candidates) {
-    if (!existsSync(filePath)) continue;
-    try {
-      const text = readFileSync(filePath, "utf-8");
-      const match = text.match(/"default_agent"\s*:\s*"([^"]+)"/);
-      if (match?.[1]?.trim()) return match[1].trim();
-    } catch {
-      // Ignore unreadable host config.
-    }
+function findTrailingUserMessage(messages: OpencodeV2ContextMessage[] | undefined): OpencodeV2ContextMessage | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "user") return msg;
   }
   return undefined;
+}
+
+function extractUserText(message: OpencodeV2ContextMessage): string {
+  if (!Array.isArray(message.content)) return "";
+  const parts: string[] = [];
+  for (const part of message.content) {
+    if (part?.type === "text" && typeof part.text === "string" && !part.text.includes("<memory-context>")) {
+      parts.push(part.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function hasInjectedMemory(message: OpencodeV2ContextMessage): boolean {
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some(
+    (part) => part?.type === "text" && typeof part.text === "string" && part.text.includes("<memory-context>"),
+  );
+}
+
+function buildTurnKey(message: OpencodeV2ContextMessage, userText: string): string {
+  if (typeof message.id === "string" && message.id.length > 0) return message.id;
+  return createHash("sha1").update(userText).digest("hex");
 }
 
 async function readSessionMessages(ctx: OpencodeV2Context, sessionID: string): Promise<OpencodeV2Message[]> {
@@ -172,86 +183,66 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
 
       const ownSessions = new Set<string>();
       const sessionCache = new Map<string, SessionIdentity>();
-      const observedAgents = new Map<string, string>();
-      let defaultAgent: string | undefined = readDefaultAgentFromOpencodeConfig();
 
-      let agentTransformHandle: OpencodeV2HookHandle | undefined;
-      if (typeof ctx.agent?.transform === "function") {
+      async function fetchSessionInfo(sessionID: string): Promise<OpencodeV2SessionInfo | undefined> {
+        if (typeof ctx.session?.get !== "function") return undefined;
         try {
-          agentTransformHandle = await ctx.agent.transform((draft) => {
-            const name = draft?.default?.();
-            if (typeof name === "string" && name.trim()) {
-              defaultAgent = name.trim();
-            }
-          });
+          return unwrapSessionInfo(await ctx.session.get({ sessionID }));
         } catch {
-          // Non-fatal: fall back to opencode.jsonc default_agent.
+          return undefined;
         }
       }
 
-      const contextHookHandle = await ctx.session.hook("context", (input) => {
-        if (input?.sessionID && typeof input.agent === "string" && input.agent.trim()) {
-          observedAgents.set(input.sessionID, input.agent.trim());
-        }
-      });
+      async function resolveSessionForEvent(sessionID: string): Promise<SessionIdentity | undefined> {
+        const cached = sessionCache.get(sessionID);
+        if (ownSessions.has(sessionID) && cached) return cached;
 
-      async function resolveSession(
-        sessionID: string,
-        opts: { checkLocation: boolean },
-      ): Promise<SessionIdentity | undefined> {
-        let info: OpencodeV2SessionInfo | undefined;
-        if (typeof ctx.session?.get === "function") {
-          try {
-            info = unwrapSessionInfo(await ctx.session.get({ sessionID }));
-          } catch {
-            info = undefined;
-          }
+        const info = await fetchSessionInfo(sessionID);
+        if (!ownSessions.has(sessionID) && !belongsToLocation(info, ctx.location)) {
+          return undefined;
         }
+        if (!info) return cached;
 
-        if (opts.checkLocation && !ownSessions.has(sessionID)) {
-          if (!belongsToLocation(info, ctx.location)) {
-            return undefined;
-          }
-        }
-
-        if (info) {
-          const resolvedAgent =
-            (typeof info.agent === "string" && info.agent.trim()) ||
-            observedAgents.get(sessionID) ||
-            defaultAgent;
-          const identity: SessionIdentity = {
-            sessionID,
-            agent: resolvedAgent,
-            parentID: info.parentID,
-          };
-          sessionCache.set(sessionID, identity);
-          return identity;
-        }
-
-        return sessionCache.get(sessionID);
+        const identity: SessionIdentity = {
+          sessionID,
+          agent: info.agent ?? cached?.agent,
+          parentID: info.parentID,
+        };
+        sessionCache.set(sessionID, identity);
+        return identity;
       }
 
-      const promptHookHandle = await ctx.session.hook("prompt", async (input) => {
-        if (!input?.sessionID) return;
-        ownSessions.add(input.sessionID);
+      const contextHookHandle = await ctx.session.hook("context", async (input) => {
+        const sessionID = input?.sessionID;
+        if (!sessionID) return;
 
-        const identity = await resolveSession(input.sessionID, { checkLocation: false });
-        if (!identity) return;
+        ownSessions.add(sessionID);
 
-        const memoryBlock = await engine.onPrompt(identity, input.prompt?.text ?? "");
+        const cached = sessionCache.get(sessionID);
+        const info = cached ? undefined : await fetchSessionInfo(sessionID);
+        const identity: SessionIdentity = {
+          sessionID,
+          agent: input.agent ?? info?.agent ?? cached?.agent,
+          parentID: info ? info.parentID : cached?.parentID,
+        };
+        sessionCache.set(sessionID, identity);
+
+        if (!engine.isSessionEligible(identity)) return;
+
+        const trailingUser = findTrailingUserMessage(input.messages);
+        if (!trailingUser || hasInjectedMemory(trailingUser)) return;
+
+        const userText = extractUserText(trailingUser);
+        if (!userText) return;
+
+        const turnKey = buildTurnKey(trailingUser, userText);
+        const memoryBlock = await engine.onPrompt(identity, userText, turnKey);
         if (!memoryBlock) return;
 
-        try {
-          await ctx.session?.synthetic({
-            sessionID: input.sessionID,
-            text: memoryBlock,
-            description: "Hindsight memory",
-            resume: false,
-          });
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          warn(`Failed to inject synthetic memory message: ${reason}`);
+        if (!Array.isArray(trailingUser.content)) {
+          trailingUser.content = [];
         }
+        trailingUser.content.push({ type: "text", text: memoryBlock });
       });
 
       const abortController = new AbortController();
@@ -270,7 +261,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
               const isCompaction = eventType === "session.compaction.ended";
               if (!isIdle && !isCompaction) continue;
 
-              const identity = await resolveSession(sessionID, { checkLocation: true });
+              const identity = await resolveSessionForEvent(sessionID);
               if (!identity || !engine.isSessionEligible(identity)) continue;
 
               const messages = await readSessionMessages(ctx, sessionID);
@@ -290,9 +281,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
       }
 
       return async () => {
-        promptHookHandle?.dispose?.();
         contextHookHandle?.dispose?.();
-        agentTransformHandle?.dispose?.();
         abortController.abort();
         await eventLoopDone;
         await engine.flush();

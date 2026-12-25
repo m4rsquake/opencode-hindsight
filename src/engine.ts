@@ -11,10 +11,15 @@ export interface SessionIdentity {
 
 export interface MemoryEngine {
   isSessionEligible(session: SessionIdentity): boolean;
-  onPrompt(session: SessionIdentity, promptText: string): Promise<string | undefined>;
+  onPrompt(session: SessionIdentity, promptText: string, turnKey?: string): Promise<string | undefined>;
   onSessionIdle(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
   onCompactionEnded(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
   flush(): Promise<void>;
+}
+
+interface TurnRecallCache {
+  turnKey: string;
+  block: string | undefined;
 }
 
 interface TranscriptCheckpoint {
@@ -50,6 +55,7 @@ export function createMemoryEngine(deps: {
   const allowedAgents = new Set(config.agents.include);
   const cursors = new Map<string, SessionCursor>();
   const queues = new Map<string, Promise<void>>();
+  const recallCache = new Map<string, TurnRecallCache>();
 
   function isSessionEligible(session: SessionIdentity): boolean {
     if (session.parentID) return false;
@@ -127,14 +133,30 @@ export function createMemoryEngine(deps: {
     }
   }
 
-  async function onPrompt(session: SessionIdentity, promptText: string): Promise<string | undefined> {
+  async function onPrompt(
+    session: SessionIdentity,
+    promptText: string,
+    turnKey?: string,
+  ): Promise<string | undefined> {
     if (!isSessionEligible(session)) return undefined;
     const trimmed = promptText.trim();
     if (!trimmed) return undefined;
 
+    if (turnKey) {
+      const cached = recallCache.get(session.sessionID);
+      if (cached && cached.turnKey === turnKey) {
+        return cached.block;
+      }
+    }
+
     const query = trimmed.slice(0, config.recall.query_max_chars);
     const items = await client.recall(query);
-    return formatRecallBlock(items);
+    const block = formatRecallBlock(items);
+
+    if (turnKey) {
+      recallCache.set(session.sessionID, { turnKey, block });
+    }
+    return block;
   }
 
   async function onSessionIdle(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {

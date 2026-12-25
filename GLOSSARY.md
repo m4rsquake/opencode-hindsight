@@ -13,7 +13,7 @@ A top-level OpenCode agent explicitly listed in the opt-in allowlist; when the a
 _Avoid_: Enabled agent, active agent
 
 **Recall**:
-The per-turn retrieval of relevant memories from the **Memory Bank**, injected into the turn as persistent conversation context before the model responds.
+The per-turn retrieval of relevant memories from the **Memory Bank**, injected ephemerally into the turn's outgoing model context before the model responds.
 _Avoid_: Search, lookup, prefetch
 
 **Retain**:

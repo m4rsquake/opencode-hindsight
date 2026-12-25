@@ -2,21 +2,24 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DEFAULT_CONFIG, type PluginConfig } from "./config.ts";
 import type { HindsightClient, RecallItem, RetainPayload } from "./hindsight-client.ts";
-import { createOpencodeHindsightPlugin, type OpencodeV2Context, type OpencodeV2Event } from "./opencode-plugin.ts";
+import {
+  createOpencodeHindsightPlugin,
+  type OpencodeV2Context,
+  type OpencodeV2ContextHookInput,
+  type OpencodeV2ContextMessage,
+  type OpencodeV2Event,
+} from "./opencode-plugin.ts";
 import type { OpencodeV2Message } from "./transcript.ts";
 
 interface FakeHost {
   ctx: OpencodeV2Context;
-  triggerPrompt(sessionID: string, text: string): Promise<void>;
+  triggerContext(input: OpencodeV2ContextHookInput): Promise<void>;
   emitEvent(event: OpencodeV2Event): void;
-  closeEvents(): void;
-  syntheticCalls: Array<{ sessionID: string; text: string; description?: string; resume?: boolean }>;
   disposedHooks: number;
 }
 
 function createFakeHost(opts: {
   directory?: string;
-  defaultAgent?: string;
   sessions: Record<
     string,
     { agent?: string; parentID?: string | null; directory?: string; messages?: OpencodeV2Message[] }
@@ -24,8 +27,7 @@ function createFakeHost(opts: {
   pluginOptions?: Record<string, unknown>;
 }): FakeHost {
   const dir = opts.directory ?? "/workspace/app";
-  let promptHandler: ((input: { sessionID: string; prompt?: { text?: string } }) => Promise<void> | void) | undefined;
-  const syntheticCalls: FakeHost["syntheticCalls"] = [];
+  let contextHandler: ((input: OpencodeV2ContextHookInput) => Promise<void> | void) | undefined;
   let disposedHooks = 0;
 
   const eventQueue: OpencodeV2Event[] = [];
@@ -35,31 +37,16 @@ function createFakeHost(opts: {
   const ctx: OpencodeV2Context = {
     options: opts.pluginOptions,
     location: { directory: dir, workspaceID: "ws-1" },
-    agent: opts.defaultAgent
-      ? {
-          transform(fn) {
-            fn({ default: () => opts.defaultAgent });
-            return {
-              dispose() {
-                disposedHooks += 1;
-              },
-            };
-          },
-        }
-      : undefined,
     session: {
-      hook(name: string, handler: (...args: any[]) => any) {
-        if (name === "prompt") {
-          promptHandler = handler;
+      hook(name, handler) {
+        if (name === "context") {
+          contextHandler = handler;
         }
         return {
           dispose() {
             disposedHooks += 1;
           },
         };
-      },
-      async synthetic(input) {
-        syntheticCalls.push(input);
       },
       async get({ sessionID }) {
         const s = opts.sessions[sessionID];
@@ -105,19 +92,14 @@ function createFakeHost(opts: {
 
   return {
     ctx,
-    syntheticCalls,
     get disposedHooks() {
       return disposedHooks;
     },
-    async triggerPrompt(sessionID, text) {
-      await promptHandler?.({ sessionID, prompt: { text } });
+    async triggerContext(input) {
+      await contextHandler?.(input);
     },
     emitEvent(event) {
       eventQueue.push(event);
-      waitingResolve?.();
-    },
-    closeEvents() {
-      closed = true;
       waitingResolve?.();
     },
   };
@@ -160,7 +142,7 @@ describe("createOpencodeHindsightPlugin", () => {
     assert.equal(cleanup, undefined);
   });
 
-  it("injects synthetic recall on prompt and retains on idle only for eligible sessions in this location", async () => {
+  it("injects ephemeral recall via context hook using native input.agent, caches intra-turn, and retains eligible sessions", async () => {
     const { client, recallCalls, retainCalls } = makeFakeClient([{ text: "Remembered fact" }]);
     const plugin = createOpencodeHindsightPlugin({
       loadConfigFn: () => makeConfig({ agents: { include: ["orchestrator"] } }),
@@ -170,11 +152,12 @@ describe("createOpencodeHindsightPlugin", () => {
     const host = createFakeHost({
       directory: "/workspace/app",
       sessions: {
+        // Default-agent session where session_v2.agent is NULL, resolved natively from context hook input.agent.
         "s-ok": {
-          agent: "orchestrator",
+          agent: undefined,
           messages: [
-            { type: "user", text: "hi" },
-            { type: "assistant", content: [{ type: "text", text: "hello" }] },
+            { type: "user", text: "what do you remember?" },
+            { type: "assistant", content: [{ type: "text", text: "Remembered fact." }] },
           ],
         },
         "s-sub": {
@@ -198,61 +181,48 @@ describe("createOpencodeHindsightPlugin", () => {
 
     const cleanup = await plugin.setup(host.ctx);
 
-    await host.triggerPrompt("s-ok", "what do you remember?");
-    await host.triggerPrompt("s-sub", "subagent prompt");
+    const turn1Pass1: OpencodeV2ContextMessage[] = [
+      { id: "m1", role: "user", content: [{ type: "text", text: "what do you remember?" }] },
+    ];
+    await host.triggerContext({ sessionID: "s-ok", agent: "orchestrator", messages: turn1Pass1 });
+
+    // Second LLM pass in the same turn (e.g. after a tool call): reuses cached recall without re-calling Hindsight.
+    const turn1Pass2: OpencodeV2ContextMessage[] = [
+      { id: "m1", role: "user", content: [{ type: "text", text: "what do you remember?" }] },
+      { id: "m2", role: "assistant", content: [{ type: "tool-call" }] },
+    ];
+    await host.triggerContext({ sessionID: "s-ok", agent: "orchestrator", messages: turn1Pass2 });
+
+    // Subagent and non-included agent are untouched.
+    const subMessages: OpencodeV2ContextMessage[] = [
+      { id: "m-sub", role: "user", content: [{ type: "text", text: "subagent prompt" }] },
+    ];
+    await host.triggerContext({ sessionID: "s-sub", agent: "orchestrator", messages: subMessages });
+
+    const exploreMessages: OpencodeV2ContextMessage[] = [
+      { id: "m-exp", role: "user", content: [{ type: "text", text: "explore prompt" }] },
+    ];
+    await host.triggerContext({ sessionID: "s-exp", agent: "explore", messages: exploreMessages });
 
     assert.deepEqual(recallCalls, ["what do you remember?"]);
-    assert.equal(host.syntheticCalls.length, 1);
-    assert.equal(host.syntheticCalls[0]?.sessionID, "s-ok");
-    assert.equal(host.syntheticCalls[0]?.description, "Hindsight memory");
-    assert.equal(host.syntheticCalls[0]?.resume, false);
-    assert.ok(host.syntheticCalls[0]?.text.includes("- Remembered fact"));
+    assert.equal(turn1Pass1[0]?.content?.length, 2);
+    assert.ok(turn1Pass1[0]?.content?.[1]?.text?.includes("- Remembered fact"));
+    assert.equal(turn1Pass2[0]?.content?.length, 2);
+    assert.equal(turn1Pass2[0]?.content?.[1]?.text, turn1Pass1[0]?.content?.[1]?.text);
+    assert.equal(subMessages[0]?.content?.length, 1);
+    assert.equal(exploreMessages[0]?.content?.length, 1);
 
     host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-ok" } });
     host.emitEvent({ type: "session.idle", data: { sessionID: "s-ok" } });
     host.emitEvent({ type: "session.idle", data: { sessionID: "s-sub" } });
     host.emitEvent({ type: "session.idle", data: { sessionID: "s-other-project" } });
 
-    // Allow the async event loop to drain queued events before shutdown.
     await new Promise((r) => setTimeout(r, 20));
     await cleanup?.();
 
     assert.equal(retainCalls.length, 1);
     assert.equal(retainCalls[0]?.documentId, "s-ok");
-    assert.equal(host.disposedHooks, 2);
-  });
-
-  it("falls back to host default agent when session.get returns agent=undefined", async () => {
-    const { client, recallCalls, retainCalls } = makeFakeClient([{ text: "Default-agent memory" }]);
-    const plugin = createOpencodeHindsightPlugin({
-      loadConfigFn: () => makeConfig({ agents: { include: ["orchestrator"] } }),
-      createClientFn: () => client,
-    });
-
-    const host = createFakeHost({
-      defaultAgent: "orchestrator",
-      sessions: {
-        "s-default": {
-          // Simulates OpenCode v2 default-agent session where session_v2.agent is NULL.
-          agent: undefined,
-          messages: [
-            { type: "user", text: "who am I?" },
-            { type: "assistant", content: [{ type: "text", text: "You are msg." }] },
-          ],
-        },
-      },
-    });
-
-    const cleanup = await plugin.setup(host.ctx);
-    await host.triggerPrompt("s-default", "who am I?");
-    host.emitEvent({ type: "session.idle", data: { sessionID: "s-default" } });
-    await new Promise((r) => setTimeout(r, 20));
-    await cleanup?.();
-
-    assert.deepEqual(recallCalls, ["who am I?"]);
-    assert.equal(host.syntheticCalls.length, 1);
-    assert.equal(retainCalls.length, 1);
-    assert.equal(retainCalls[0]?.documentId, "s-default");
+    assert.equal(host.disposedHooks, 1);
   });
 
   it("flushes buffered turns on cleanup when retain.every_n_turns > 1", async () => {
