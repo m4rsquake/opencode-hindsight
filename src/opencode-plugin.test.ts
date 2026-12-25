@@ -16,6 +16,7 @@ interface FakeHost {
 
 function createFakeHost(opts: {
   directory?: string;
+  defaultAgent?: string;
   sessions: Record<
     string,
     { agent?: string; parentID?: string | null; directory?: string; messages?: OpencodeV2Message[] }
@@ -34,8 +35,20 @@ function createFakeHost(opts: {
   const ctx: OpencodeV2Context = {
     options: opts.pluginOptions,
     location: { directory: dir, workspaceID: "ws-1" },
+    agent: opts.defaultAgent
+      ? {
+          transform(fn) {
+            fn({ default: () => opts.defaultAgent });
+            return {
+              dispose() {
+                disposedHooks += 1;
+              },
+            };
+          },
+        }
+      : undefined,
     session: {
-      hook(name, handler) {
+      hook(name: string, handler: (...args: any[]) => any) {
         if (name === "prompt") {
           promptHandler = handler;
         }
@@ -206,7 +219,40 @@ describe("createOpencodeHindsightPlugin", () => {
 
     assert.equal(retainCalls.length, 1);
     assert.equal(retainCalls[0]?.documentId, "s-ok");
-    assert.equal(host.disposedHooks, 1);
+    assert.equal(host.disposedHooks, 2);
+  });
+
+  it("falls back to host default agent when session.get returns agent=undefined", async () => {
+    const { client, recallCalls, retainCalls } = makeFakeClient([{ text: "Default-agent memory" }]);
+    const plugin = createOpencodeHindsightPlugin({
+      loadConfigFn: () => makeConfig({ agents: { include: ["orchestrator"] } }),
+      createClientFn: () => client,
+    });
+
+    const host = createFakeHost({
+      defaultAgent: "orchestrator",
+      sessions: {
+        "s-default": {
+          // Simulates OpenCode v2 default-agent session where session_v2.agent is NULL.
+          agent: undefined,
+          messages: [
+            { type: "user", text: "who am I?" },
+            { type: "assistant", content: [{ type: "text", text: "You are msg." }] },
+          ],
+        },
+      },
+    });
+
+    const cleanup = await plugin.setup(host.ctx);
+    await host.triggerPrompt("s-default", "who am I?");
+    host.emitEvent({ type: "session.idle", data: { sessionID: "s-default" } });
+    await new Promise((r) => setTimeout(r, 20));
+    await cleanup?.();
+
+    assert.deepEqual(recallCalls, ["who am I?"]);
+    assert.equal(host.syntheticCalls.length, 1);
+    assert.equal(retainCalls.length, 1);
+    assert.equal(retainCalls[0]?.documentId, "s-default");
   });
 
   it("flushes buffered turns on cleanup when retain.every_n_turns > 1", async () => {

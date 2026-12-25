@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { loadConfig, resolveBankId, type LoadConfigInput, type PluginConfig } from "./config.ts";
 import { createMemoryEngine, type SessionIdentity } from "./engine.ts";
 import { createHindsightClient, type HindsightClient, type HindsightClientOptions } from "./hindsight-client.ts";
@@ -33,10 +36,19 @@ export interface OpencodeV2HookHandle {
 export interface OpencodeV2Context {
   options?: Record<string, unknown>;
   location?: OpencodeV2Location;
+  agent?: {
+    transform?(
+      fn: (draft: { default?(): string | undefined }) => void | Promise<void>,
+    ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
+  };
   session?: {
     hook(
       name: "prompt",
       handler: (input: OpencodeV2PromptInput) => Promise<void> | void,
+    ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
+    hook(
+      name: "context",
+      handler: (input: { sessionID?: string; agent?: string }) => Promise<void> | void,
     ): OpencodeV2HookHandle | Promise<OpencodeV2HookHandle>;
     synthetic(input: {
       sessionID: string;
@@ -44,7 +56,7 @@ export interface OpencodeV2Context {
       description?: string;
       resume?: boolean;
     }): Promise<void>;
-    get?(input: { sessionID: string }): Promise<OpencodeV2SessionInfo | undefined>;
+    get?(input: { sessionID: string }): Promise<OpencodeV2SessionInfo | { data?: OpencodeV2SessionInfo } | undefined>;
     context?(input: { sessionID: string }): Promise<OpencodeV2Message[] | { messages?: OpencodeV2Message[] } | undefined>;
   };
   event?: {
@@ -83,6 +95,32 @@ function belongsToLocation(info: OpencodeV2SessionInfo | undefined, ctxLocation:
     return false;
   }
   return true;
+}
+
+function unwrapSessionInfo(
+  raw: OpencodeV2SessionInfo | { data?: OpencodeV2SessionInfo } | undefined,
+): OpencodeV2SessionInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  if ("data" in raw && raw.data && typeof raw.data === "object") return raw.data;
+  return raw as OpencodeV2SessionInfo;
+}
+
+function readDefaultAgentFromOpencodeConfig(): string | undefined {
+  const candidates = [
+    path.join(os.homedir(), ".config", "opencode", "opencode.jsonc"),
+    path.join(os.homedir(), ".config", "opencode", "opencode.json"),
+  ];
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) continue;
+    try {
+      const text = readFileSync(filePath, "utf-8");
+      const match = text.match(/"default_agent"\s*:\s*"([^"]+)"/);
+      if (match?.[1]?.trim()) return match[1].trim();
+    } catch {
+      // Ignore unreadable host config.
+    }
+  }
+  return undefined;
 }
 
 async function readSessionMessages(ctx: OpencodeV2Context, sessionID: string): Promise<OpencodeV2Message[]> {
@@ -134,6 +172,28 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
 
       const ownSessions = new Set<string>();
       const sessionCache = new Map<string, SessionIdentity>();
+      const observedAgents = new Map<string, string>();
+      let defaultAgent: string | undefined = readDefaultAgentFromOpencodeConfig();
+
+      let agentTransformHandle: OpencodeV2HookHandle | undefined;
+      if (typeof ctx.agent?.transform === "function") {
+        try {
+          agentTransformHandle = await ctx.agent.transform((draft) => {
+            const name = draft?.default?.();
+            if (typeof name === "string" && name.trim()) {
+              defaultAgent = name.trim();
+            }
+          });
+        } catch {
+          // Non-fatal: fall back to opencode.jsonc default_agent.
+        }
+      }
+
+      const contextHookHandle = await ctx.session.hook("context", (input) => {
+        if (input?.sessionID && typeof input.agent === "string" && input.agent.trim()) {
+          observedAgents.set(input.sessionID, input.agent.trim());
+        }
+      });
 
       async function resolveSession(
         sessionID: string,
@@ -142,7 +202,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
         let info: OpencodeV2SessionInfo | undefined;
         if (typeof ctx.session?.get === "function") {
           try {
-            info = await ctx.session.get({ sessionID });
+            info = unwrapSessionInfo(await ctx.session.get({ sessionID }));
           } catch {
             info = undefined;
           }
@@ -155,9 +215,13 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
         }
 
         if (info) {
+          const resolvedAgent =
+            (typeof info.agent === "string" && info.agent.trim()) ||
+            observedAgents.get(sessionID) ||
+            defaultAgent;
           const identity: SessionIdentity = {
             sessionID,
-            agent: info.agent,
+            agent: resolvedAgent,
             parentID: info.parentID,
           };
           sessionCache.set(sessionID, identity);
@@ -227,6 +291,8 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
 
       return async () => {
         promptHookHandle?.dispose?.();
+        contextHookHandle?.dispose?.();
+        agentTransformHandle?.dispose?.();
         abortController.abort();
         await eventLoopDone;
         await engine.flush();
