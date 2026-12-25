@@ -82,16 +82,10 @@ function normalizeUrl(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function normalizePositiveInt(value: unknown): number | undefined {
+function normalizeInt(value: unknown, min: number): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
   const int = Math.floor(value);
-  return int > 0 ? int : undefined;
-}
-
-function normalizeNonNegativeInt(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
-  const int = Math.floor(value);
-  return int >= 0 ? int : undefined;
+  return int >= min ? int : undefined;
 }
 
 function normalizeStringList(value: unknown): string[] | undefined {
@@ -127,20 +121,20 @@ function applyLayer(target: PluginConfig, raw: Record<string, unknown>): void {
     if (typeof raw.recall.budget === "string" && VALID_BUDGETS.has(raw.recall.budget as RecallBudget)) {
       target.recall.budget = raw.recall.budget as RecallBudget;
     }
-    const maxTokens = normalizePositiveInt(raw.recall.max_tokens);
+    const maxTokens = normalizeInt(raw.recall.max_tokens, 1);
     if (maxTokens !== undefined) target.recall.max_tokens = maxTokens;
 
-    const queryMaxChars = normalizePositiveInt(raw.recall.query_max_chars);
+    const queryMaxChars = normalizeInt(raw.recall.query_max_chars, 1);
     if (queryMaxChars !== undefined) target.recall.query_max_chars = queryMaxChars;
 
-    const timeoutMs = normalizePositiveInt(raw.recall.timeout_ms);
+    const timeoutMs = normalizeInt(raw.recall.timeout_ms, 1);
     if (timeoutMs !== undefined) target.recall.timeout_ms = timeoutMs;
   }
 
   if (isRecord(raw.retain)) {
     if (typeof raw.retain.enabled === "boolean") target.retain.enabled = raw.retain.enabled;
 
-    const everyNTurns = normalizeNonNegativeInt(raw.retain.every_n_turns);
+    const everyNTurns = normalizeInt(raw.retain.every_n_turns, 0);
     if (everyNTurns !== undefined) target.retain.every_n_turns = everyNTurns;
 
     if (typeof raw.retain.actions === "boolean") target.retain.actions = raw.retain.actions;
@@ -154,8 +148,8 @@ function applyLayer(target: PluginConfig, raw: Record<string, unknown>): void {
   }
 }
 
-export function defaultGlobalConfigPath(): string {
-  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+export function defaultGlobalConfigPath(env: Record<string, string | undefined> = process.env): string {
+  const xdg = env.XDG_CONFIG_HOME?.trim();
   const base = xdg && xdg.length > 0 ? xdg : path.join(os.homedir(), ".config");
   return path.join(base, "opencode", "hindsight.json");
 }
@@ -170,7 +164,8 @@ export function loadConfig(input: LoadConfigInput = {}): PluginConfig {
     retain: { ...DEFAULT_CONFIG.retain },
   };
 
-  const globalPath = input.globalConfigPath ?? defaultGlobalConfigPath();
+  const env = input.env ?? process.env;
+  const globalPath = input.globalConfigPath ?? defaultGlobalConfigPath(env);
   const globalLayer = readJsonFile(globalPath, input.onWarn);
   if (globalLayer) applyLayer(config, globalLayer);
 
@@ -184,7 +179,6 @@ export function loadConfig(input: LoadConfigInput = {}): PluginConfig {
     applyLayer(config, input.pluginOptions);
   }
 
-  const env = input.env ?? process.env;
   const envLayer: Record<string, unknown> = {};
   if (env.HINDSIGHT_API_URL) envLayer.api_url = env.HINDSIGHT_API_URL;
   if (env.HINDSIGHT_API_KEY) envLayer.api_key = env.HINDSIGHT_API_KEY;

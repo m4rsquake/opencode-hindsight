@@ -26,7 +26,6 @@ export interface RetainPayload {
 export interface HindsightClient {
   recall(query: string): Promise<RecallItem[]>;
   retain(payload: RetainPayload): Promise<boolean>;
-  supportsAppend(): Promise<boolean>;
 }
 
 export interface HindsightClientOptions {
@@ -66,7 +65,9 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
   const fetchFn: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const retainTimeoutMs = options.retainTimeoutMs ?? DEFAULT_RETAIN_TIMEOUT_MS;
 
-  let appendSupportPromise: Promise<boolean> | undefined;
+  let cachedAppendSupport: boolean | undefined;
+  let inflightProbe: Promise<boolean | undefined> | undefined;
+  let legacyBatchSeq = 0;
 
   function buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
@@ -78,7 +79,7 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
     return headers;
   }
 
-  async function probeVersion(): Promise<boolean> {
+  async function probeVersion(): Promise<boolean | undefined> {
     for (const suffix of ["/v1/version", "/version"]) {
       try {
         const res = await fetchFn(`${baseUrl}${suffix}`, {
@@ -91,17 +92,25 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
         const raw = typeof data.version === "string" ? data.version : typeof data.api_version === "string" ? data.api_version : "";
         if (raw) return isAtLeast050(raw);
       } catch {
-        // Fall through to next endpoint or fallback.
+        // Fall through to next endpoint; transient errors are not cached.
       }
     }
-    return false;
+    return undefined;
   }
 
-  function supportsAppend(): Promise<boolean> {
-    if (!appendSupportPromise) {
-      appendSupportPromise = probeVersion();
+  async function resolveSupportsAppend(): Promise<boolean> {
+    if (cachedAppendSupport !== undefined) return cachedAppendSupport;
+    if (!inflightProbe) {
+      inflightProbe = probeVersion().finally(() => {
+        inflightProbe = undefined;
+      });
     }
-    return appendSupportPromise;
+    const result = await inflightProbe;
+    if (result !== undefined) {
+      cachedAppendSupport = result;
+      return result;
+    }
+    return false;
   }
 
   async function recall(query: string): Promise<RecallItem[]> {
@@ -155,12 +164,17 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
     if (payload.messages.length === 0) return true;
     const url = `${baseUrl}/v1/default/banks/${encodedBank}/memories`;
     try {
-      const canAppend = await supportsAppend();
+      const canAppend = await resolveSupportsAppend();
+      // On servers without update_mode="append" (< 0.5.0), give each delta batch a distinct
+      // document_id so subsequent turns never overwrite earlier turns in the same session.
+      const documentId = canAppend
+        ? payload.documentId
+        : `${payload.documentId}-${Date.now()}-${++legacyBatchSeq}`;
       const item: Record<string, unknown> = {
         content: JSON.stringify(payload.messages),
         timestamp: payload.timestamp,
         context: payload.context,
-        document_id: payload.documentId,
+        document_id: documentId,
         tags: payload.tags,
         observation_scopes: payload.observationScopes,
         metadata: payload.metadata,
@@ -191,5 +205,5 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
     }
   }
 
-  return { recall, retain, supportsAppend };
+  return { recall, retain };
 }

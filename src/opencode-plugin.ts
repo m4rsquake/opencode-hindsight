@@ -1,7 +1,7 @@
 import { loadConfig, resolveBankId, type LoadConfigInput, type PluginConfig } from "./config.ts";
 import { createMemoryEngine, type SessionIdentity } from "./engine.ts";
 import { createHindsightClient, type HindsightClient, type HindsightClientOptions } from "./hindsight-client.ts";
-import type { Oc2Message } from "./transcript.ts";
+import type { OpencodeV2Message } from "./transcript.ts";
 
 export interface OpencodeV2Location {
   directory?: string;
@@ -45,7 +45,7 @@ export interface OpencodeV2Context {
       resume?: boolean;
     }): Promise<void>;
     get?(input: { sessionID: string }): Promise<OpencodeV2SessionInfo | undefined>;
-    context?(input: { sessionID: string }): Promise<Oc2Message[] | { messages?: Oc2Message[] } | undefined>;
+    context?(input: { sessionID: string }): Promise<OpencodeV2Message[] | { messages?: OpencodeV2Message[] } | undefined>;
   };
   event?: {
     subscribe(input: { signal: AbortSignal }): AsyncIterable<OpencodeV2Event>;
@@ -85,7 +85,7 @@ function belongsToLocation(info: OpencodeV2SessionInfo | undefined, ctxLocation:
   return true;
 }
 
-async function readSessionMessages(ctx: OpencodeV2Context, sessionID: string): Promise<Oc2Message[]> {
+async function readSessionMessages(ctx: OpencodeV2Context, sessionID: string): Promise<OpencodeV2Message[]> {
   if (typeof ctx.session?.context !== "function") return [];
   try {
     const raw = await ctx.session.context({ sessionID });
@@ -135,7 +135,10 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
       const ownSessions = new Set<string>();
       const sessionCache = new Map<string, SessionIdentity>();
 
-      async function resolveSession(sessionID: string, requireLocationCheck: boolean): Promise<SessionIdentity | undefined> {
+      async function resolveSession(
+        sessionID: string,
+        opts: { checkLocation: boolean },
+      ): Promise<SessionIdentity | undefined> {
         let info: OpencodeV2SessionInfo | undefined;
         if (typeof ctx.session?.get === "function") {
           try {
@@ -145,7 +148,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
           }
         }
 
-        if (requireLocationCheck && !ownSessions.has(sessionID)) {
+        if (opts.checkLocation && !ownSessions.has(sessionID)) {
           if (!belongsToLocation(info, ctx.location)) {
             return undefined;
           }
@@ -168,7 +171,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
         if (!input?.sessionID) return;
         ownSessions.add(input.sessionID);
 
-        const identity = await resolveSession(input.sessionID, false);
+        const identity = await resolveSession(input.sessionID, { checkLocation: false });
         if (!identity) return;
 
         const memoryBlock = await engine.onPrompt(identity, input.prompt?.text ?? "");
@@ -203,7 +206,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
               const isCompaction = eventType === "session.compaction.ended";
               if (!isIdle && !isCompaction) continue;
 
-              const identity = await resolveSession(sessionID, true);
+              const identity = await resolveSession(sessionID, { checkLocation: true });
               if (!identity || !engine.isSessionEligible(identity)) continue;
 
               const messages = await readSessionMessages(ctx, sessionID);

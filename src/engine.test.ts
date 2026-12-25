@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { DEFAULT_CONFIG, type PluginConfig } from "./config.ts";
 import { createMemoryEngine } from "./engine.ts";
 import type { HindsightClient, RecallItem, RetainPayload } from "./hindsight-client.ts";
-import type { Oc2Message } from "./transcript.ts";
+import type { OpencodeV2Message } from "./transcript.ts";
 
 function makeConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
   return {
@@ -26,9 +26,6 @@ function makeFakeClient(opts: { recallItems?: RecallItem[]; retainOk?: boolean }
     async retain(payload) {
       retainCalls.push(payload);
       return opts.retainOk ?? true;
-    },
-    async supportsAppend() {
-      return true;
     },
   };
   return { client, recallCalls, retainCalls };
@@ -122,7 +119,7 @@ describe("MemoryEngine retain", () => {
     });
 
     const session = { sessionID: "s1", agent: "orchestrator" };
-    const transcriptTurn1: Oc2Message[] = [
+    const transcriptTurn1: OpencodeV2Message[] = [
       {
         type: "user",
         text: "<memory-context>\n# Hindsight Memory\n- old fact\n</memory-context>",
@@ -159,7 +156,7 @@ describe("MemoryEngine retain", () => {
     ]);
 
     // Turn 2 arrives -> only delta messages are appended!
-    const transcriptTurn2: Oc2Message[] = [
+    const transcriptTurn2: OpencodeV2Message[] = [
       ...transcriptTurn1,
       { type: "user", text: "Thanks!", time: { created: 1700000003000 } },
       { type: "assistant", content: [{ type: "text", text: "You're welcome." }], time: { created: 1700000004000 } },
@@ -212,21 +209,21 @@ describe("MemoryEngine retain", () => {
     });
 
     const session = { sessionID: "s1", agent: "orchestrator" };
-    const t1: Oc2Message[] = [
+    const t1: OpencodeV2Message[] = [
       { type: "user", text: "turn 1" },
       { type: "assistant", content: [{ type: "text", text: "reply 1" }] },
     ];
-    const t2: Oc2Message[] = [
+    const t2: OpencodeV2Message[] = [
       ...t1,
       { type: "user", text: "turn 2" },
       { type: "assistant", content: [{ type: "text", text: "reply 2" }] },
     ];
-    const t3: Oc2Message[] = [
+    const t3: OpencodeV2Message[] = [
       ...t2,
       { type: "user", text: "turn 3" },
       { type: "assistant", content: [{ type: "text", text: "reply 3" }] },
     ];
-    const t4: Oc2Message[] = [
+    const t4: OpencodeV2Message[] = [
       ...t3,
       { type: "user", text: "turn 4" },
       { type: "assistant", content: [{ type: "text", text: "reply 4" }] },
@@ -252,7 +249,7 @@ describe("MemoryEngine retain", () => {
     ]);
   });
 
-  it("flushes unsent turns on compaction end", async () => {
+  it("flushes buffered pre-compaction turns even when compaction passes post-compaction summary", async () => {
     const { client, retainCalls } = makeFakeClient();
     const engine = createMemoryEngine({
       config: makeConfig({
@@ -263,19 +260,36 @@ describe("MemoryEngine retain", () => {
     });
 
     const session = { sessionID: "s1", agent: "orchestrator" };
-    const t1: Oc2Message[] = [
+    const preCompaction: OpencodeV2Message[] = [
       { type: "user", text: "before compact" },
       { type: "assistant", content: [{ type: "text", text: "noted" }] },
     ];
+    const postCompaction: OpencodeV2Message[] = [
+      { type: "assistant", content: [{ type: "text", text: "[Compacted summary of prior conversation]" }] },
+    ];
 
-    await engine.onSessionIdle(session, t1);
+    await engine.onSessionIdle(session, preCompaction);
     assert.equal(retainCalls.length, 0);
 
-    await engine.onCompactionEnded(session, t1);
+    await engine.onCompactionEnded(session, postCompaction);
     assert.equal(retainCalls.length, 1);
     assert.deepEqual(retainCalls[0]?.messages, [
       { role: "user", content: "before compact" },
       { role: "assistant", content: "noted" },
+    ]);
+
+    // Next turn after compaction only retains the new turn, not the compacted summary.
+    const nextTurn: OpencodeV2Message[] = [
+      ...postCompaction,
+      { type: "user", text: "after compact" },
+      { type: "assistant", content: [{ type: "text", text: "continuing" }] },
+    ];
+    await engine.onSessionIdle(session, nextTurn);
+    await engine.flush();
+    assert.equal(retainCalls.length, 2);
+    assert.deepEqual(retainCalls[1]?.messages, [
+      { role: "user", content: "after compact" },
+      { role: "assistant", content: "continuing" },
     ]);
   });
 });

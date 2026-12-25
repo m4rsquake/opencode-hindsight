@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PluginConfig } from "./config.ts";
 import type { HindsightClient, RetainMessage } from "./hindsight-client.ts";
-import { formatRecallBlock, normalizeOc2Messages, type Oc2Message } from "./transcript.ts";
+import { formatRecallBlock, normalizeOpencodeV2Messages, type OpencodeV2Message } from "./transcript.ts";
 
 export interface SessionIdentity {
   sessionID: string;
@@ -12,19 +12,24 @@ export interface SessionIdentity {
 export interface MemoryEngine {
   isSessionEligible(session: SessionIdentity): boolean;
   onPrompt(session: SessionIdentity, promptText: string): Promise<string | undefined>;
-  onSessionIdle(session: SessionIdentity, messages: Oc2Message[]): Promise<void>;
-  onCompactionEnded(session: SessionIdentity, messages: Oc2Message[]): Promise<void>;
+  onSessionIdle(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
+  onCompactionEnded(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
   flush(): Promise<void>;
 }
 
+interface TranscriptCheckpoint {
+  count: number;
+  fingerprint: string;
+}
+
 interface SessionCursor {
-  sentCount: number;
-  sentFingerprint: string;
-  seenCount: number;
-  seenFingerprint: string;
+  sent: TranscriptCheckpoint;
+  seen: TranscriptCheckpoint;
   pendingTurns: number;
   latestMessages?: RetainMessage[];
 }
+
+const EMPTY_CHECKPOINT: TranscriptCheckpoint = { count: 0, fingerprint: "" };
 
 function fingerprintMessages(messages: RetainMessage[], count: number): string {
   const hash = createHash("sha1");
@@ -69,10 +74,8 @@ export function createMemoryEngine(deps: {
     let cursor = cursors.get(sessionID);
     if (!cursor) {
       cursor = {
-        sentCount: 0,
-        sentFingerprint: "",
-        seenCount: 0,
-        seenFingerprint: "",
+        sent: { ...EMPTY_CHECKPOINT },
+        seen: { ...EMPTY_CHECKPOINT },
         pendingTurns: 0,
       };
       cursors.set(sessionID, cursor);
@@ -82,17 +85,16 @@ export function createMemoryEngine(deps: {
 
   function reconcileCursor(cursor: SessionCursor, messages: RetainMessage[]): number {
     if (
-      cursor.sentCount > 0 &&
-      (cursor.sentCount > messages.length ||
-        fingerprintMessages(messages, cursor.sentCount) !== cursor.sentFingerprint)
+      cursor.sent.count > 0 &&
+      (cursor.sent.count > messages.length ||
+        fingerprintMessages(messages, cursor.sent.count) !== cursor.sent.fingerprint)
     ) {
-      cursor.sentCount = 0;
-      cursor.sentFingerprint = "";
+      cursor.sent = { ...EMPTY_CHECKPOINT };
     }
-    return cursor.sentCount;
+    return cursor.sent.count;
   }
 
-  async function shipDelta(sessionID: string, cursor: SessionCursor, messages: RetainMessage[]): Promise<void> {
+  async function retainDelta(sessionID: string, cursor: SessionCursor, messages: RetainMessage[]): Promise<void> {
     const from = reconcileCursor(cursor, messages);
     const delta = messages.slice(from);
     if (delta.length === 0) {
@@ -116,8 +118,10 @@ export function createMemoryEngine(deps: {
     });
 
     if (ok) {
-      cursor.sentCount = messages.length;
-      cursor.sentFingerprint = fingerprintMessages(messages, messages.length);
+      cursor.sent = {
+        count: messages.length,
+        fingerprint: fingerprintMessages(messages, messages.length),
+      };
       cursor.pendingTurns = 0;
       cursor.latestMessages = undefined;
     }
@@ -133,23 +137,22 @@ export function createMemoryEngine(deps: {
     return formatRecallBlock(items);
   }
 
-  async function onSessionIdle(session: SessionIdentity, rawMessages: Oc2Message[]): Promise<void> {
+  async function onSessionIdle(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {
     if (!config.retain.enabled || !isSessionEligible(session)) return;
 
     await enqueue(session.sessionID, async () => {
-      const messages = normalizeOc2Messages(rawMessages, { includeActions: config.retain.actions });
+      const messages = normalizeOpencodeV2Messages(rawMessages, { includeActions: config.retain.actions });
       if (messages.length === 0) return;
 
       const cursor = getCursor(session.sessionID);
       const currentFingerprint = fingerprintMessages(messages, messages.length);
 
       // Duplicate idle/execution-succeeded event for an unchanged transcript: no-op.
-      if (messages.length === cursor.seenCount && currentFingerprint === cursor.seenFingerprint) {
+      if (messages.length === cursor.seen.count && currentFingerprint === cursor.seen.fingerprint) {
         return;
       }
 
-      cursor.seenCount = messages.length;
-      cursor.seenFingerprint = currentFingerprint;
+      cursor.seen = { count: messages.length, fingerprint: currentFingerprint };
       cursor.latestMessages = messages;
 
       const from = reconcileCursor(cursor, messages);
@@ -160,26 +163,35 @@ export function createMemoryEngine(deps: {
 
       const cadence = config.retain.every_n_turns;
       if (cadence <= 1) {
-        await shipDelta(session.sessionID, cursor, messages);
+        await retainDelta(session.sessionID, cursor, messages);
         return;
       }
 
       cursor.pendingTurns += 1;
       if (cursor.pendingTurns >= cadence) {
-        await shipDelta(session.sessionID, cursor, messages);
+        await retainDelta(session.sessionID, cursor, messages);
       }
     });
   }
 
-  async function onCompactionEnded(session: SessionIdentity, rawMessages: Oc2Message[]): Promise<void> {
+  async function onCompactionEnded(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {
     if (!config.retain.enabled || !isSessionEligible(session)) return;
 
     await enqueue(session.sessionID, async () => {
-      const messages = normalizeOc2Messages(rawMessages, { includeActions: config.retain.actions });
       const cursor = getCursor(session.sessionID);
-      const toShip = messages.length > 0 ? messages : cursor.latestMessages ?? [];
-      if (toShip.length === 0) return;
-      await shipDelta(session.sessionID, cursor, toShip);
+      if (cursor.latestMessages && cursor.latestMessages.length > 0) {
+        // Flush any buffered pre-compaction turns before resetting the cursor for the compacted history.
+        await retainDelta(session.sessionID, cursor, cursor.latestMessages);
+        const postCompaction = normalizeOpencodeV2Messages(rawMessages, { includeActions: config.retain.actions });
+        const postFp = fingerprintMessages(postCompaction, postCompaction.length);
+        cursor.sent = { count: postCompaction.length, fingerprint: postFp };
+        cursor.seen = { count: postCompaction.length, fingerprint: postFp };
+        return;
+      }
+
+      const messages = normalizeOpencodeV2Messages(rawMessages, { includeActions: config.retain.actions });
+      if (messages.length === 0) return;
+      await retainDelta(session.sessionID, cursor, messages);
     });
   }
 
@@ -188,7 +200,7 @@ export function createMemoryEngine(deps: {
     for (const [sessionID, cursor] of cursors.entries()) {
       if (cursor.latestMessages && cursor.latestMessages.length > 0) {
         const snapshot = cursor.latestMessages;
-        tasks.push(enqueue(sessionID, () => shipDelta(sessionID, cursor, snapshot)));
+        tasks.push(enqueue(sessionID, () => retainDelta(sessionID, cursor, snapshot)));
       }
     }
     await Promise.all(tasks);

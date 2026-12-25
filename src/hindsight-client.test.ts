@@ -123,14 +123,14 @@ describe("createHindsightClient", () => {
     ]);
   });
 
-  it("omits update_mode when server version < 0.5.0", async () => {
-    let sentItem: Record<string, unknown> | undefined;
+  it("omits update_mode and isolates batch document_id when server version < 0.5.0", async () => {
+    const sentItems: Array<Record<string, unknown>> = [];
     const fakeFetch: FetchLike = async (url, init) => {
       if (String(url).endsWith("/v1/version")) {
         return new Response(JSON.stringify({ version: "0.4.9" }), { status: 200 });
       }
       const parsed = JSON.parse(String(init?.body)) as { items: Array<Record<string, unknown>> };
-      sentItem = parsed.items[0];
+      if (parsed.items[0]) sentItems.push(parsed.items[0]);
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
 
@@ -144,14 +144,75 @@ describe("createHindsightClient", () => {
 
     await client.retain({
       documentId: "sess-legacy",
-      messages: [{ role: "user", content: "hi" }],
+      messages: [{ role: "user", content: "turn 1" }],
       timestamp: "2026-12-25T10:00:00.000Z",
       tags: ["session:sess-legacy"],
       observationScopes: "shared",
       metadata: {},
       context: "opencode conversation",
     });
+    await client.retain({
+      documentId: "sess-legacy",
+      messages: [{ role: "user", content: "turn 2" }],
+      timestamp: "2026-12-25T10:01:00.000Z",
+      tags: ["session:sess-legacy"],
+      observationScopes: "shared",
+      metadata: {},
+      context: "opencode conversation",
+    });
 
-    assert.equal(sentItem?.update_mode, undefined);
+    assert.equal(sentItems.length, 2);
+    assert.equal(sentItems[0]?.update_mode, undefined);
+    assert.equal(sentItems[1]?.update_mode, undefined);
+    assert.notEqual(sentItems[0]?.document_id, sentItems[1]?.document_id);
+  });
+
+  it("retries version probe after a transient failure instead of permanently caching false", async () => {
+    let versionCalls = 0;
+    const sentItems: Array<Record<string, unknown>> = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/v1/version") || urlStr.endsWith("/version")) {
+        versionCalls += 1;
+        if (versionCalls <= 2) {
+          throw new Error("ECONNREFUSED");
+        }
+        return new Response(JSON.stringify({ version: "0.5.3" }), { status: 200 });
+      }
+      const parsed = JSON.parse(String(init?.body)) as { items: Array<Record<string, unknown>> };
+      if (parsed.items[0]) sentItems.push(parsed.items[0]);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const client = createHindsightClient({
+      apiUrl: "http://127.0.0.1:8888",
+      apiKey: "",
+      bankId: "hermes",
+      recall: { budget: "mid", max_tokens: 2000, timeout_ms: 5000 },
+      fetchImpl: fakeFetch,
+    });
+
+    await client.retain({
+      documentId: "sess-retry",
+      messages: [{ role: "user", content: "turn 1" }],
+      timestamp: "2026-12-25T10:00:00.000Z",
+      tags: ["session:sess-retry"],
+      observationScopes: "shared",
+      metadata: {},
+      context: "opencode conversation",
+    });
+    await client.retain({
+      documentId: "sess-retry",
+      messages: [{ role: "user", content: "turn 2" }],
+      timestamp: "2026-12-25T10:01:00.000Z",
+      tags: ["session:sess-retry"],
+      observationScopes: "shared",
+      metadata: {},
+      context: "opencode conversation",
+    });
+
+    assert.equal(sentItems[0]?.update_mode, undefined);
+    assert.equal(sentItems[1]?.update_mode, "append");
+    assert.equal(sentItems[1]?.document_id, "sess-retry");
   });
 });

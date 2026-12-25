@@ -1,6 +1,6 @@
 import type { RecallItem, RetainMessage } from "./hindsight-client.ts";
 
-export interface Oc2ContentPart {
+export interface OpencodeV2ContentPart {
   type?: string;
   text?: string;
   name?: string;
@@ -10,10 +10,10 @@ export interface Oc2ContentPart {
   };
 }
 
-export interface Oc2Message {
+export interface OpencodeV2Message {
   type?: string;
   text?: string;
-  content?: Oc2ContentPart[];
+  content?: OpencodeV2ContentPart[];
   time?: { created?: number };
 }
 
@@ -61,8 +61,8 @@ function formatToolAction(name: string, state?: { input?: unknown; status?: stri
   return target ? `${prefix} ${name} ${target}` : `${prefix} ${name}`;
 }
 
-export function normalizeOc2Messages(
-  messages: Oc2Message[],
+export function normalizeOpencodeV2Messages(
+  messages: OpencodeV2Message[],
   options: { includeActions: boolean },
 ): RetainMessage[] {
   const out: RetainMessage[] = [];

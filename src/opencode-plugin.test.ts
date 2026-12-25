@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { DEFAULT_CONFIG, type PluginConfig } from "./config.ts";
 import type { HindsightClient, RecallItem, RetainPayload } from "./hindsight-client.ts";
 import { createOpencodeHindsightPlugin, type OpencodeV2Context, type OpencodeV2Event } from "./opencode-plugin.ts";
-import type { Oc2Message } from "./transcript.ts";
+import type { OpencodeV2Message } from "./transcript.ts";
 
 interface FakeHost {
   ctx: OpencodeV2Context;
@@ -16,7 +16,10 @@ interface FakeHost {
 
 function createFakeHost(opts: {
   directory?: string;
-  sessions: Record<string, { agent?: string; parentID?: string | null; directory?: string; messages?: Oc2Message[] }>;
+  sessions: Record<
+    string,
+    { agent?: string; parentID?: string | null; directory?: string; messages?: OpencodeV2Message[] }
+  >;
   pluginOptions?: Record<string, unknown>;
 }): FakeHost {
   const dir = opts.directory ?? "/workspace/app";
@@ -117,9 +120,6 @@ function makeFakeClient(recallItems: RecallItem[] = []) {
     },
     async retain(payload) {
       retainCalls.push(payload);
-      return true;
-    },
-    async supportsAppend() {
       return true;
     },
   };
