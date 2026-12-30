@@ -21,6 +21,7 @@ export interface PluginConfig {
   retain: {
     enabled: boolean;
     every_n_turns: number;
+    idle_timeout_ms: number;
     actions: boolean;
     observation_scopes: ObservationScopes;
   };
@@ -53,6 +54,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   retain: {
     enabled: true,
     every_n_turns: 0,
+    idle_timeout_ms: 60 * 60 * 1000,
     actions: true,
     observation_scopes: "shared",
   },
@@ -136,6 +138,9 @@ function applyLayer(target: PluginConfig, raw: Record<string, unknown>): void {
 
     const everyNTurns = normalizeInt(raw.retain.every_n_turns, 0);
     if (everyNTurns !== undefined) target.retain.every_n_turns = everyNTurns;
+
+    const idleTimeoutMs = normalizeInt(raw.retain.idle_timeout_ms, 0);
+    if (idleTimeoutMs !== undefined) target.retain.idle_timeout_ms = idleTimeoutMs;
 
     if (typeof raw.retain.actions === "boolean") target.retain.actions = raw.retain.actions;
 

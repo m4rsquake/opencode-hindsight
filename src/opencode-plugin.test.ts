@@ -145,7 +145,11 @@ describe("createOpencodeHindsightPlugin", () => {
   it("injects ephemeral recall via context hook using native input.agent, caches intra-turn, and retains eligible sessions", async () => {
     const { client, recallCalls, retainCalls } = makeFakeClient([{ text: "Remembered fact" }]);
     const plugin = createOpencodeHindsightPlugin({
-      loadConfigFn: () => makeConfig({ agents: { include: ["orchestrator"] } }),
+      loadConfigFn: () =>
+        makeConfig({
+          agents: { include: ["orchestrator"] },
+          retain: { ...DEFAULT_CONFIG.retain, idle_timeout_ms: 0 },
+        }),
       createClientFn: () => client,
     });
 
@@ -213,9 +217,8 @@ describe("createOpencodeHindsightPlugin", () => {
     assert.equal(exploreMessages[0]?.content?.length, 1);
 
     host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-ok" } });
-    host.emitEvent({ type: "session.idle", data: { sessionID: "s-ok" } });
-    host.emitEvent({ type: "session.idle", data: { sessionID: "s-sub" } });
-    host.emitEvent({ type: "session.idle", data: { sessionID: "s-other-project" } });
+    host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-sub" } });
+    host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-other-project" } });
 
     await new Promise((r) => setTimeout(r, 20));
     await cleanup?.();
@@ -225,13 +228,72 @@ describe("createOpencodeHindsightPlugin", () => {
     assert.equal(host.disposedHooks, 1);
   });
 
-  it("flushes buffered turns on cleanup when retain.every_n_turns > 1", async () => {
+  it("retains after idle_timeout_ms and ignores session.idle events", async () => {
     const { client, retainCalls } = makeFakeClient();
     const plugin = createOpencodeHindsightPlugin({
       loadConfigFn: () =>
         makeConfig({
           agents: { include: ["orchestrator"] },
-          retain: { enabled: true, every_n_turns: 5, actions: false, observation_scopes: "shared" },
+          retain: {
+            enabled: true,
+            every_n_turns: 0,
+            idle_timeout_ms: 40,
+            actions: false,
+            observation_scopes: "shared",
+          },
+        }),
+      createClientFn: () => client,
+    });
+
+    const host = createFakeHost({
+      sessions: {
+        "s-idle": {
+          agent: "orchestrator",
+          messages: [
+            { type: "user", text: "idle turn" },
+            { type: "assistant", content: [{ type: "text", text: "idle reply" }] },
+          ],
+        },
+      },
+    });
+
+    const cleanup = await plugin.setup(host.ctx);
+
+    host.emitEvent({ type: "session.idle", data: { sessionID: "s-idle" } });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(retainCalls.length, 0);
+
+    host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-idle" } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(retainCalls.length, 0);
+
+    // New execution activity cancels the pending timer.
+    host.emitEvent({ type: "session.execution.started", data: { sessionID: "s-idle" } });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(retainCalls.length, 0);
+
+    // Execution finishes again and stays idle past idle_timeout_ms.
+    host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-idle" } });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(retainCalls.length, 1);
+    assert.equal(retainCalls[0]?.documentId, "s-idle");
+
+    await cleanup?.();
+  });
+
+  it("flushes buffered turns on cleanup before idle timeout expires", async () => {
+    const { client, retainCalls } = makeFakeClient();
+    const plugin = createOpencodeHindsightPlugin({
+      loadConfigFn: () =>
+        makeConfig({
+          agents: { include: ["orchestrator"] },
+          retain: {
+            enabled: true,
+            every_n_turns: 0,
+            idle_timeout_ms: 60 * 60 * 1000,
+            actions: false,
+            observation_scopes: "shared",
+          },
         }),
       createClientFn: () => client,
     });
@@ -249,7 +311,7 @@ describe("createOpencodeHindsightPlugin", () => {
     });
 
     const cleanup = await plugin.setup(host.ctx);
-    host.emitEvent({ type: "session.idle", data: { sessionID: "s-buf" } });
+    host.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "s-buf" } });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(retainCalls.length, 0);
 

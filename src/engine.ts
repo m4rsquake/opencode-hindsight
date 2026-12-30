@@ -11,8 +11,9 @@ export interface SessionIdentity {
 
 export interface MemoryEngine {
   isSessionEligible(session: SessionIdentity): boolean;
+  onSessionActivity(sessionID: string): void;
   onPrompt(session: SessionIdentity, promptText: string, turnKey?: string): Promise<string | undefined>;
-  onSessionIdle(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
+  onTurnEnded(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
   onCompactionEnded(session: SessionIdentity, messages: OpencodeV2Message[]): Promise<void>;
   flush(): Promise<void>;
 }
@@ -56,6 +57,40 @@ export function createMemoryEngine(deps: {
   const cursors = new Map<string, SessionCursor>();
   const queues = new Map<string, Promise<void>>();
   const recallCache = new Map<string, TurnRecallCache>();
+  const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function cancelIdleTimer(sessionID: string): void {
+    const timer = idleTimers.get(sessionID);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      idleTimers.delete(sessionID);
+    }
+  }
+
+  function scheduleIdleRetain(sessionID: string): void {
+    const delayMs = config.retain.idle_timeout_ms;
+    if (delayMs <= 0) return;
+
+    cancelIdleTimer(sessionID);
+    const timer = setTimeout(() => {
+      if (idleTimers.get(sessionID) !== timer) return;
+      idleTimers.delete(sessionID);
+
+      void enqueue(sessionID, async () => {
+        // Skip if newer activity re-armed the timer while queued.
+        if (idleTimers.has(sessionID)) return;
+        const cursor = cursors.get(sessionID);
+        if (!cursor?.latestMessages || cursor.latestMessages.length === 0) return;
+        await retainDelta(sessionID, cursor, cursor.latestMessages);
+      });
+    }, delayMs);
+    timer.unref?.();
+    idleTimers.set(sessionID, timer);
+  }
+
+  function onSessionActivity(sessionID: string): void {
+    cancelIdleTimer(sessionID);
+  }
 
   function isSessionEligible(session: SessionIdentity): boolean {
     if (session.parentID) return false;
@@ -138,6 +173,7 @@ export function createMemoryEngine(deps: {
     promptText: string,
     turnKey?: string,
   ): Promise<string | undefined> {
+    cancelIdleTimer(session.sessionID);
     if (!isSessionEligible(session)) return undefined;
     const trimmed = promptText.trim();
     if (!trimmed) return undefined;
@@ -159,7 +195,7 @@ export function createMemoryEngine(deps: {
     return block;
   }
 
-  async function onSessionIdle(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {
+  async function onTurnEnded(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {
     if (!config.retain.enabled || !isSessionEligible(session)) return;
 
     await enqueue(session.sessionID, async () => {
@@ -169,8 +205,15 @@ export function createMemoryEngine(deps: {
       const cursor = getCursor(session.sessionID);
       const currentFingerprint = fingerprintMessages(messages, messages.length);
 
-      // Duplicate idle/execution-succeeded event for an unchanged transcript: no-op.
       if (messages.length === cursor.seen.count && currentFingerprint === cursor.seen.fingerprint) {
+        if (
+          cursor.latestMessages &&
+          cursor.latestMessages.length > 0 &&
+          config.retain.idle_timeout_ms > 0 &&
+          !idleTimers.has(session.sessionID)
+        ) {
+          scheduleIdleRetain(session.sessionID);
+        }
         return;
       }
 
@@ -180,18 +223,28 @@ export function createMemoryEngine(deps: {
       const from = reconcileCursor(cursor, messages);
       if (messages.length <= from) {
         cursor.latestMessages = undefined;
+        cancelIdleTimer(session.sessionID);
         return;
       }
 
       const cadence = config.retain.every_n_turns;
-      if (cadence <= 1) {
+      const idleTimeoutMs = config.retain.idle_timeout_ms;
+
+      if (cadence === 1 || (cadence === 0 && idleTimeoutMs <= 0)) {
+        cancelIdleTimer(session.sessionID);
         await retainDelta(session.sessionID, cursor, messages);
         return;
       }
 
       cursor.pendingTurns += 1;
-      if (cursor.pendingTurns >= cadence) {
+      if (cadence > 1 && cursor.pendingTurns >= cadence) {
+        cancelIdleTimer(session.sessionID);
         await retainDelta(session.sessionID, cursor, messages);
+        return;
+      }
+
+      if (idleTimeoutMs > 0) {
+        scheduleIdleRetain(session.sessionID);
       }
     });
   }
@@ -199,10 +252,12 @@ export function createMemoryEngine(deps: {
   async function onCompactionEnded(session: SessionIdentity, rawMessages: OpencodeV2Message[]): Promise<void> {
     if (!config.retain.enabled || !isSessionEligible(session)) return;
 
+    cancelIdleTimer(session.sessionID);
     await enqueue(session.sessionID, async () => {
+      cancelIdleTimer(session.sessionID);
       const cursor = getCursor(session.sessionID);
       if (cursor.latestMessages && cursor.latestMessages.length > 0) {
-        // Flush any buffered pre-compaction turns before resetting the cursor for the compacted history.
+        // Flush buffered pre-compaction turns before resetting cursor to compacted history.
         await retainDelta(session.sessionID, cursor, cursor.latestMessages);
         const postCompaction = normalizeOpencodeV2Messages(rawMessages, { includeActions: config.retain.actions });
         const postFp = fingerprintMessages(postCompaction, postCompaction.length);
@@ -218,6 +273,11 @@ export function createMemoryEngine(deps: {
   }
 
   async function flush(): Promise<void> {
+    for (const timer of idleTimers.values()) {
+      clearTimeout(timer);
+    }
+    idleTimers.clear();
+
     const tasks: Promise<void>[] = [];
     for (const [sessionID, cursor] of cursors.entries()) {
       if (cursor.latestMessages && cursor.latestMessages.length > 0) {
@@ -231,8 +291,9 @@ export function createMemoryEngine(deps: {
 
   return {
     isSessionEligible,
+    onSessionActivity,
     onPrompt,
-    onSessionIdle,
+    onTurnEnded,
     onCompactionEnded,
     flush,
   };

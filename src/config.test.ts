@@ -32,6 +32,7 @@ describe("loadConfig", () => {
       assert.deepEqual(cfg.retain, {
         enabled: true,
         every_n_turns: 0,
+        idle_timeout_ms: 60 * 60 * 1000,
         actions: true,
         observation_scopes: "shared",
       });
@@ -51,7 +52,7 @@ describe("loadConfig", () => {
           bank_id: "global-bank",
           agents: { include: ["orchestrator"] },
           recall: { budget: "high", max_tokens: 3000 },
-          retain: { every_n_turns: 5, actions: false },
+          retain: { every_n_turns: 5, idle_timeout_ms: 30_000, actions: false },
         }),
       );
 
@@ -90,6 +91,7 @@ describe("loadConfig", () => {
       assert.deepEqual(cfg.retain, {
         enabled: true,
         every_n_turns: 2,
+        idle_timeout_ms: 30_000,
         actions: false,
         observation_scopes: "shared",
       });
@@ -109,7 +111,7 @@ describe("loadConfig", () => {
         pluginOptions: {
           agents: { include: ["  orchestrator  ", "", 123, "orchestrator"] },
           recall: { budget: "extreme", max_tokens: -10, query_max_chars: 0, timeout_ms: -1 },
-          retain: { every_n_turns: -3, observation_scopes: "invalid" },
+          retain: { every_n_turns: -3, idle_timeout_ms: -100, observation_scopes: "invalid" },
         },
         env: {},
       });
@@ -120,6 +122,7 @@ describe("loadConfig", () => {
       assert.equal(cfg.recall.query_max_chars, 800);
       assert.equal(cfg.recall.timeout_ms, 5000);
       assert.equal(cfg.retain.every_n_turns, 0);
+      assert.equal(cfg.retain.idle_timeout_ms, 60 * 60 * 1000);
       assert.equal(cfg.retain.observation_scopes, "shared");
     } finally {
       rmSync(dir, { recursive: true, force: true });

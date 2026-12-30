@@ -42,7 +42,7 @@ describe("MemoryEngine eligibility (agents.include + subagents)", () => {
     assert.equal(injected, undefined);
     assert.equal(recallCalls.length, 0);
 
-    await engine.onSessionIdle({ sessionID: "s1", agent: "orchestrator" }, [
+    await engine.onTurnEnded({ sessionID: "s1", agent: "orchestrator" }, [
       { type: "user", text: "hello" },
       { type: "assistant", content: [{ type: "text", text: "hi" }] },
     ]);
@@ -60,7 +60,7 @@ describe("MemoryEngine eligibility (agents.include + subagents)", () => {
 
     const subagentSession = { sessionID: "child-1", agent: "orchestrator", parentID: "parent-1" };
     assert.equal(await engine.onPrompt(subagentSession, "hello"), undefined);
-    await engine.onSessionIdle(subagentSession, [
+    await engine.onTurnEnded(subagentSession, [
       { type: "user", text: "hello" },
       { type: "assistant", content: [{ type: "text", text: "hi" }] },
     ]);
@@ -125,12 +125,12 @@ describe("MemoryEngine recall", () => {
 });
 
 describe("MemoryEngine retain", () => {
-  it("retains immediately when every_n_turns=0, strips injected memory, includes compact tool actions, and deduplicates repeat idle events", async () => {
+  it("retains immediately when every_n_turns=0 and idle_timeout_ms=0, strips injected memory, includes compact tool actions, and deduplicates repeat events", async () => {
     const { client, retainCalls } = makeFakeClient();
     const engine = createMemoryEngine({
       config: makeConfig({
         agents: { include: ["orchestrator"] },
-        retain: { enabled: true, every_n_turns: 0, actions: true, observation_scopes: "shared" },
+        retain: { enabled: true, every_n_turns: 0, idle_timeout_ms: 0, actions: true, observation_scopes: "shared" },
       }),
       client,
     });
@@ -158,9 +158,8 @@ describe("MemoryEngine retain", () => {
       },
     ];
 
-    // Both execution.succeeded and session.idle fire with the same transcript -> only 1 retain!
-    await engine.onSessionIdle(session, transcriptTurn1);
-    await engine.onSessionIdle(session, transcriptTurn1);
+    await engine.onTurnEnded(session, transcriptTurn1);
+    await engine.onTurnEnded(session, transcriptTurn1);
 
     assert.equal(retainCalls.length, 1);
     assert.equal(retainCalls[0]?.documentId, "s1");
@@ -172,13 +171,12 @@ describe("MemoryEngine retain", () => {
       { role: "assistant", content: "[Action] Edit src/app.ts", timestamp: new Date(1700000002000).toISOString() },
     ]);
 
-    // Turn 2 arrives -> only delta messages are appended!
     const transcriptTurn2: OpencodeV2Message[] = [
       ...transcriptTurn1,
       { type: "user", text: "Thanks!", time: { created: 1700000003000 } },
       { type: "assistant", content: [{ type: "text", text: "You're welcome." }], time: { created: 1700000004000 } },
     ];
-    await engine.onSessionIdle(session, transcriptTurn2);
+    await engine.onTurnEnded(session, transcriptTurn2);
 
     assert.equal(retainCalls.length, 2);
     assert.deepEqual(retainCalls[1]?.messages, [
@@ -192,12 +190,12 @@ describe("MemoryEngine retain", () => {
     const engine = createMemoryEngine({
       config: makeConfig({
         agents: { include: ["orchestrator"] },
-        retain: { enabled: true, every_n_turns: 0, actions: false, observation_scopes: "shared" },
+        retain: { enabled: true, every_n_turns: 0, idle_timeout_ms: 0, actions: false, observation_scopes: "shared" },
       }),
       client,
     });
 
-    await engine.onSessionIdle({ sessionID: "s1", agent: "orchestrator" }, [
+    await engine.onTurnEnded({ sessionID: "s1", agent: "orchestrator" }, [
       { type: "user", text: "Run tests" },
       {
         type: "assistant",
@@ -215,12 +213,79 @@ describe("MemoryEngine retain", () => {
     ]);
   });
 
-  it("batches turns according to retain.every_n_turns and flushes remainder on compaction or shutdown", async () => {
+  it("retains after 1h idle by default, resets timer on new activity, and re-arms after an unchanged interrupted turn", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const { client, retainCalls } = makeFakeClient();
     const engine = createMemoryEngine({
       config: makeConfig({
         agents: { include: ["orchestrator"] },
-        retain: { enabled: true, every_n_turns: 3, actions: false, observation_scopes: "shared" },
+        retain: { ...DEFAULT_CONFIG.retain, actions: false },
+      }),
+      client,
+    });
+
+    const session = { sessionID: "s1", agent: "orchestrator" };
+    const t1: OpencodeV2Message[] = [
+      { type: "user", text: "turn 1" },
+      { type: "assistant", content: [{ type: "text", text: "reply 1" }] },
+    ];
+    const t2: OpencodeV2Message[] = [
+      ...t1,
+      { type: "user", text: "turn 2" },
+      { type: "assistant", content: [{ type: "text", text: "reply 2" }] },
+    ];
+
+    await engine.onTurnEnded(session, t1);
+    t.mock.timers.tick(50 * 60 * 1000);
+    await Promise.resolve();
+    assert.equal(retainCalls.length, 0);
+
+    // Activity at 50m cancels timer; an interrupted turn with unchanged transcript re-arms it.
+    engine.onSessionActivity("s1");
+    t.mock.timers.tick(20 * 60 * 1000);
+    await Promise.resolve();
+    assert.equal(retainCalls.length, 0);
+
+    await engine.onTurnEnded(session, t1);
+    t.mock.timers.tick(30 * 60 * 1000);
+    await Promise.resolve();
+    assert.equal(retainCalls.length, 0);
+
+    // A new turn finishes and resets the 1h countdown.
+    await engine.onPrompt(session, "turn 2", "m2");
+    await engine.onTurnEnded(session, t2);
+    t.mock.timers.tick(59 * 60 * 1000);
+    await Promise.resolve();
+    assert.equal(retainCalls.length, 0);
+
+    t.mock.timers.tick(60 * 1000);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    assert.equal(retainCalls.length, 1);
+    assert.deepEqual(retainCalls[0]?.messages, [
+      { role: "user", content: "turn 1" },
+      { role: "assistant", content: "reply 1" },
+      { role: "user", content: "turn 2" },
+      { role: "assistant", content: "reply 2" },
+    ]);
+
+    await engine.flush();
+    assert.equal(retainCalls.length, 1);
+  });
+
+  it("batches turns according to retain.every_n_turns and flushes remainder on idle timeout or shutdown", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, retainCalls } = makeFakeClient();
+    const engine = createMemoryEngine({
+      config: makeConfig({
+        agents: { include: ["orchestrator"] },
+        retain: {
+          enabled: true,
+          every_n_turns: 3,
+          idle_timeout_ms: 60 * 60 * 1000,
+          actions: false,
+          observation_scopes: "shared",
+        },
       }),
       client,
     });
@@ -246,32 +311,44 @@ describe("MemoryEngine retain", () => {
       { type: "assistant", content: [{ type: "text", text: "reply 4" }] },
     ];
 
-    await engine.onSessionIdle(session, t1);
-    await engine.onSessionIdle(session, t1); // duplicate idle must not advance turn count
-    await engine.onSessionIdle(session, t2);
+    await engine.onTurnEnded(session, t1);
+    await engine.onTurnEnded(session, t1);
+    await engine.onTurnEnded(session, t2);
     assert.equal(retainCalls.length, 0);
 
-    await engine.onSessionIdle(session, t3);
+    await engine.onTurnEnded(session, t3);
     assert.equal(retainCalls.length, 1);
     assert.equal(retainCalls[0]?.messages.length, 6);
 
-    await engine.onSessionIdle(session, t4);
+    await engine.onTurnEnded(session, t4);
     assert.equal(retainCalls.length, 1);
 
-    await engine.flush();
+    t.mock.timers.tick(60 * 60 * 1000);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
     assert.equal(retainCalls.length, 2);
     assert.deepEqual(retainCalls[1]?.messages, [
       { role: "user", content: "turn 4" },
       { role: "assistant", content: "reply 4" },
     ]);
+
+    await engine.flush();
+    assert.equal(retainCalls.length, 2);
   });
 
-  it("flushes buffered pre-compaction turns even when compaction passes post-compaction summary", async () => {
+  it("flushes buffered pre-compaction turns and cancels pending idle timer without duplicate retain", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const { client, retainCalls } = makeFakeClient();
     const engine = createMemoryEngine({
       config: makeConfig({
         agents: { include: ["orchestrator"] },
-        retain: { enabled: true, every_n_turns: 5, actions: false, observation_scopes: "shared" },
+        retain: {
+          enabled: true,
+          every_n_turns: 5,
+          idle_timeout_ms: 60 * 60 * 1000,
+          actions: false,
+          observation_scopes: "shared",
+        },
       }),
       client,
     });
@@ -285,7 +362,7 @@ describe("MemoryEngine retain", () => {
       { type: "assistant", content: [{ type: "text", text: "[Compacted summary of prior conversation]" }] },
     ];
 
-    await engine.onSessionIdle(session, preCompaction);
+    await engine.onTurnEnded(session, preCompaction);
     assert.equal(retainCalls.length, 0);
 
     await engine.onCompactionEnded(session, postCompaction);
@@ -295,13 +372,17 @@ describe("MemoryEngine retain", () => {
       { role: "assistant", content: "noted" },
     ]);
 
-    // Next turn after compaction only retains the new turn, not the compacted summary.
+    // Old idle timer must be cancelled and not fire again.
+    t.mock.timers.tick(60 * 60 * 1000);
+    await Promise.resolve();
+    assert.equal(retainCalls.length, 1);
+
     const nextTurn: OpencodeV2Message[] = [
       ...postCompaction,
       { type: "user", text: "after compact" },
       { type: "assistant", content: [{ type: "text", text: "continuing" }] },
     ];
-    await engine.onSessionIdle(session, nextTurn);
+    await engine.onTurnEnded(session, nextTurn);
     await engine.flush();
     assert.equal(retainCalls.length, 2);
     assert.deepEqual(retainCalls[1]?.messages, [

@@ -72,8 +72,7 @@ export interface PluginDependencies {
   onWarn?: (message: string) => void;
 }
 
-const IDLE_EVENTS = new Set([
-  "session.idle",
+const EXECUTION_ENDED_EVENTS = new Set([
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
@@ -216,6 +215,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
         const sessionID = input?.sessionID;
         if (!sessionID) return;
 
+        engine.onSessionActivity(sessionID);
         ownSessions.add(sessionID);
 
         const cached = sessionCache.get(sessionID);
@@ -257,9 +257,14 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
               const sessionID = event?.data?.sessionID;
               if (!eventType || !sessionID) continue;
 
-              const isIdle = IDLE_EVENTS.has(eventType);
+              if (eventType === "session.execution.started") {
+                engine.onSessionActivity(sessionID);
+                continue;
+              }
+
+              const isExecutionEnded = EXECUTION_ENDED_EVENTS.has(eventType);
               const isCompaction = eventType === "session.compaction.ended";
-              if (!isIdle && !isCompaction) continue;
+              if (!isExecutionEnded && !isCompaction) continue;
 
               const identity = await resolveSessionForEvent(sessionID);
               if (!identity || !engine.isSessionEligible(identity)) continue;
@@ -268,7 +273,7 @@ export function createOpencodeHindsightPlugin(deps: PluginDependencies = {}): Op
               if (isCompaction) {
                 await engine.onCompactionEnded(identity, messages);
               } else {
-                await engine.onSessionIdle(identity, messages);
+                await engine.onTurnEnded(identity, messages);
               }
             }
           } catch (error) {
