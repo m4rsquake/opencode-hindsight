@@ -1,7 +1,23 @@
 {
-  "name": "opencode-hindsight",
+  "name": "@m4rsquake/opencode-hindsight",
   "version": "0.1.0",
   "description": "OpenCode v2 plugin for per-turn Hindsight memory recall and conversation retention",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/m4rsquake/opencode-hindsight.git"
+  },
+  "homepage": "https://github.com/m4rsquake/opencode-hindsight#readme",
+  "bugs": {
+    "url": "https://github.com/m4rsquake/opencode-hindsight/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "hindsight",
+    "memory",
+    "ai-agent"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
@@ -14,7 +30,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"src/**/*.test.ts\"",
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js",
-    "check": "npm run typecheck && npm test && npm run build"
+    "check": "npm run typecheck && npm test && npm run build",
+    "prepublishOnly": "npm run check"
   },
   "engines": {
     "node": ">=22.0.0"
