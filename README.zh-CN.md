@@ -22,7 +22,7 @@ Hindsight 官方提供了 `@vectorize-io/hindsight-coding-agents`，它和本插
 | 定位 | 极简跨会话记忆，纯被动召回与写入 | 按仓库的项目记忆体系 |
 | 适配范围 | 仅 OpenCode v2 | 一份包适配二十多种 coding agent |
 | 体积与依赖 | 构建后单文件约 28 KB，零运行时依赖 | npm 解包约 22 MB |
-| 安装方式 | 一个软链接放进 `~/.config/opencode/plugins/`，不改宿主配置 | 通过 installer 改写各家 agent 配置 |
+| 安装方式 | 一条命令：`opencode plugin add @m4rsquake/opencode-hindsight` | 通过 installer 改写各家 agent 配置 |
 | 交互方式 | 纯被动，不注册工具、不带 skill、不改系统提示词 | 走 MCP / native 工具和 companion skill |
 | 核心能力 | 仅做 recall（召回）和 retain（写入） | 注入 git 历史、维护 pages、首轮 reflect，并提供 `hindsight_search_pages`、`hindsight_read_page`、`hindsight_reflect`、`hindsight_ingest_document`、`hindsight_capture_initiative` 等工具 |
 | 分库方式 | 默认共用同一个 `bank_id`，也可用 `{project}` 按目录拆分 | 按仓库分 bank |
@@ -37,26 +37,41 @@ Hindsight 官方提供了 `@vectorize-io/hindsight-coding-agents`，它和本插
 
 环境要求：Node.js 22+、OpenCode v2，以及一个运行中的 Hindsight 服务（默认连接 `http://127.0.0.1:8888`）。
 
-1. 克隆仓库并构建单文件产物：
+使用 OpenCode 官方插件命令安装：
 
 ```bash
-git clone https://github.com/m4rsquake/opencode-hindsight.git
-cd opencode-hindsight
-npm install && npm run build
+opencode plugin add @m4rsquake/opencode-hindsight
 ```
 
-构建完成后会生成 `dist/index.js`（约 28 KB，无外部依赖）。
+该命令会自动把插件写入全局 `opencode.jsonc` 的 `plugins` 列表。
 
-2. 把插件挂到 OpenCode（二选一）：
+也可以手动在 `opencode.jsonc` 的 `plugins` 数组里添加：
 
-方式一：软链接到 OpenCode 插件目录（推荐，不用改 `opencode.json`）：
-
-```bash
-mkdir -p ~/.config/opencode/plugins
-ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
+```jsonc
+{
+  "plugins": ["@m4rsquake/opencode-hindsight"]
+}
 ```
 
-方式二：在 `opencode.json` 的插件列表里直接指向 `dist/index.js`，需要时通过 OpenCode 插件选项传入配置字段。
+如果需要通过 OpenCode 插件选项直接传配置，可以改用对象形式（`options` 里的字段与 `hindsight.json` 相同）：
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@m4rsquake/opencode-hindsight",
+      "options": {
+        "bank_id": "my-memory",
+        "agents": {
+          "include": ["build"]
+        }
+      }
+    }
+  ]
+}
+```
+
+安装完成后按 OpenCode 正常方式重载或重启即可。插件本身不会修改宿主配置。
 
 ## 最小可用配置
 
@@ -122,6 +137,23 @@ ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
 本插件在实现上参考了 Hindsight 官方包 [`@vectorize-io/hindsight-coding-agents`](https://www.npmjs.com/package/@vectorize-io/hindsight-coding-agents) 的 OpenCode 集成方式与生命周期设计（包括钩子用法、召回与写入语义以及失败降级处理）。在此基础上，本插件针对 OpenCode v2 做了轻量重写，并通过单元测试覆盖核心行为（`npm test`）。本项目为独立维护的社区插件，与 Hindsight 官方无隶属或背书关系。
 
 ## 开发与测试
+
+克隆仓库并构建单文件产物（生成 `dist/index.js`，约 28 KB，无外部依赖）：
+
+```bash
+git clone https://github.com/m4rsquake/opencode-hindsight.git
+cd opencode-hindsight
+npm install && npm run build
+```
+
+本地开发调试时，可以把 `dist/index.js` 软链接到 OpenCode 插件目录直接加载：
+
+```bash
+mkdir -p ~/.config/opencode/plugins
+ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
+```
+
+常用脚本：
 
 ```bash
 npm test        # 运行 Node 内置单元测试（src/**/*.test.ts）

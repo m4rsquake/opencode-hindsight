@@ -22,7 +22,7 @@ Hindsight offers an official package, `@vectorize-io/hindsight-coding-agents`. I
 | Goal | Minimal cross-session memory with passive recall and retain | Per-repo project memory system |
 | Supported agents | OpenCode v2 only | One package for 20+ coding agents |
 | Size and dependencies | Single ~28 KB bundled file, zero runtime dependencies | ~22 MB unpacked from npm |
-| Install method | One symlink in `~/.config/opencode/plugins/`, no host config edits | Installer modifies each agent's config |
+| Install method | One command: `opencode plugin add @m4rsquake/opencode-hindsight` | Installer modifies each agent's config |
 | Interaction style | Fully passive: no tools, no skills, no system prompt edits | MCP / native tools and companion skills |
 | Core features | Recall and retain only | Git history ingestion, maintained pages, first-turn reflect, and tools like `hindsight_search_pages`, `hindsight_read_page`, `hindsight_reflect`, `hindsight_ingest_document`, and `hindsight_capture_initiative` |
 | Memory bank layout | Shared `bank_id` by default, or split per directory with `{project}` | One bank per repository |
@@ -37,26 +37,41 @@ In short:
 
 Requirements: Node.js 22+, OpenCode v2, and a running Hindsight server (defaults to `http://127.0.0.1:8888`).
 
-1. Clone the repo and build the single-file bundle:
+Install via OpenCode's plugin CLI:
 
 ```bash
-git clone https://github.com/m4rsquake/opencode-hindsight.git
-cd opencode-hindsight
-npm install && npm run build
+opencode plugin add @m4rsquake/opencode-hindsight
 ```
 
-This creates `dist/index.js` (~28 KB, no external dependencies).
+This adds the plugin to the `plugins` list in your global `opencode.jsonc`.
 
-2. Connect the plugin to OpenCode (pick one option):
+You can also add it manually to the `plugins` array in `opencode.jsonc`:
 
-Option 1: symlink into OpenCode's plugins directory (recommended; no `opencode.json` changes needed):
-
-```bash
-mkdir -p ~/.config/opencode/plugins
-ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
+```jsonc
+{
+  "plugins": ["@m4rsquake/opencode-hindsight"]
+}
 ```
 
-Option 2: point to `dist/index.js` directly in your `opencode.json` plugin list, and pass any config fields through OpenCode plugin options if needed.
+To pass configuration directly through OpenCode plugin options, use the object form (`options` accepts the same fields as `hindsight.json`):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@m4rsquake/opencode-hindsight",
+      "options": {
+        "bank_id": "my-memory",
+        "agents": {
+          "include": ["build"]
+        }
+      }
+    }
+  ]
+}
+```
+
+Reload or restart OpenCode after installing. The plugin itself never modifies host configuration.
 
 ## Minimal setup
 
@@ -122,6 +137,23 @@ Every field except `agents.include` has a default and can be omitted:
 This plugin draws on the OpenCode integration approach and lifecycle design of the official Hindsight coding-agents package ([`@vectorize-io/hindsight-coding-agents`](https://www.npmjs.com/package/@vectorize-io/hindsight-coding-agents)), including its hook usage, recall/retain semantics, and graceful failure handling. Building on those ideas, `opencode-hindsight` is a lightweight rewrite tailored for OpenCode v2 with unit test coverage (`npm test`). It is an independent community project and is not affiliated with or endorsed by Hindsight.
 
 ## Development and testing
+
+Clone the repo and build the single-file bundle (`dist/index.js`, ~28 KB, no external dependencies):
+
+```bash
+git clone https://github.com/m4rsquake/opencode-hindsight.git
+cd opencode-hindsight
+npm install && npm run build
+```
+
+For local development, symlink `dist/index.js` into OpenCode's plugins directory to load your local build directly:
+
+```bash
+mkdir -p ~/.config/opencode/plugins
+ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
+```
+
+Common scripts:
 
 ```bash
 npm test        # Run Node's built-in unit tests (src/**/*.test.ts)
