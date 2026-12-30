@@ -117,6 +117,10 @@ ln -s "$(pwd)/dist/index.js" ~/.config/opencode/plugins/opencode-hindsight.js
 - 子 agent（带 `parentID` 的会话）永远不参与召回和写入，避免中间探索过程污染记忆库。
 - 召回类型固定查询 `observation`。
 
+## 参考与致谢
+
+本插件在实现上参考了 Hindsight 官方包 [`@vectorize-io/hindsight-coding-agents`](https://www.npmjs.com/package/@vectorize-io/hindsight-coding-agents) 的 OpenCode 集成方式与生命周期设计（包括钩子用法、召回与写入语义以及失败降级处理）。在此基础上，本插件针对 OpenCode v2 做了轻量重写，并通过单元测试覆盖核心行为（`npm test`）。本项目为独立维护的社区插件，与 Hindsight 官方无隶属或背书关系。
+
 ## 开发与测试
 
 ```bash

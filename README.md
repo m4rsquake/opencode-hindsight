@@ -117,6 +117,10 @@ Every field except `agents.include` has a default and can be omitted:
 - Subagents (sessions with `parentID`) never trigger recall or retain, keeping intermediate work out of your memory bank.
 - Recall always queries the `observation` memory type.
 
+## Credits
+
+This plugin draws on the OpenCode integration approach and lifecycle design of the official Hindsight coding-agents package ([`@vectorize-io/hindsight-coding-agents`](https://www.npmjs.com/package/@vectorize-io/hindsight-coding-agents)), including its hook usage, recall/retain semantics, and graceful failure handling. Building on those ideas, `opencode-hindsight` is a lightweight rewrite tailored for OpenCode v2 with unit test coverage (`npm test`). It is an independent community project and is not affiliated with or endorsed by Hindsight.
+
 ## Development and testing
 
 ```bash
